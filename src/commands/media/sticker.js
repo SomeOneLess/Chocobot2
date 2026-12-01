@@ -1,68 +1,83 @@
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
 import path from 'path';
 import config from '../../config/index.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export default {
   name: 'sticker',
   aliases: ['s', 'stiker'],
   category: 'media',
-  description: 'Convierte imagen o video en sticker',
+  description: 'Convierte imagen, video o audio en sticker',
   react: '🖼️',
-  reactSuccess: '✅',
-  async execute({ sock, remoteJid, msg, quoted, media, react }) {
-    await react('⏳');
-
+  async execute({ sock, remoteJid, msg, quoted, media }) {
     let buffer = null;
-    let isVideo = false;
+    let type = 'image';
 
     try {
-      if (media && (media.type === 'image' || media.type === 'video')) {
+      if (media) {
         buffer = await downloadMediaMessage(msg, 'buffer', {});
-        isVideo = media.type === 'video';
+        type = media.type || 'image';
       } else if (quoted?.message) {
         const qMsg = { key: quoted.key || msg.key, message: quoted.message };
         buffer = await downloadMediaMessage(qMsg, 'buffer', {});
-        isVideo = !!quoted.message.videoMessage;
+        if (quoted.message.videoMessage) type = 'video';
+        else if (quoted.message.audioMessage) type = 'audio';
+        else type = 'image';
       }
-    } catch (err) {
+    } catch {
       await sock.sendMessage(remoteJid, { text: '❌ No pude descargar el archivo.' });
       return;
     }
 
-    if (!buffer || buffer.length === 0) {
-      await sock.sendMessage(remoteJid, { text: 'Envía o cita una imagen/video con .s' });
+    if (!buffer?.length) {
+      await sock.sendMessage(remoteJid, { text: 'Envía o cita una imagen, video o audio con .s' });
       return;
     }
 
-    const id = Date.now();
-    const tempIn = path.join(config.paths.temp, `in_${id}`);
-    const tempOut = path.join(config.paths.temp, `out_${id}.webp`);
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const tempDir = config.paths.temp;
+    if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+    const tempIn = path.join(tempDir, `in_${id}`);
+    const tempOut = path.join(tempDir, `out_${id}.webp`);
 
     try {
-      if (!fs.existsSync(config.paths.temp)) fs.mkdirSync(config.paths.temp, { recursive: true });
       fs.writeFileSync(tempIn, buffer);
 
       const vf = 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-      const cmd = isVideo
-        ? `ffmpeg -i "${tempIn}" -t 6 -vf "${vf}" -c:v libwebp -quality 75 -loop 0 -an -vsync 0 "${tempOut}" -y`
-        : `ffmpeg -i "${tempIn}" -vf "${vf}" -c:v libwebp -quality 75 -loop 0 -an "${tempOut}" -y`;
+      let args;
 
-      await execAsync(cmd);
+      if (type === 'audio') {
+        // Audio: generar waveform visual simple como sticker estático
+        args = [
+          '-y', '-v', 'error', '-i', tempIn,
+          '-filter_complex', `showwavespic=s=512x512:colors=white,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black`,
+          '-frames:v', '1', '-c:v', 'libwebp', '-quality', '75', tempOut,
+        ];
+      } else if (type === 'video') {
+        args = [
+          '-y', '-v', 'error', '-i', tempIn, '-t', '6',
+          '-vf', vf, '-c:v', 'libwebp', '-quality', '70', '-loop', '0', '-an', tempOut,
+        ];
+      } else {
+        args = [
+          '-y', '-v', 'error', '-i', tempIn,
+          '-vf', vf, '-c:v', 'libwebp', '-quality', '75', '-loop', '0', '-an', tempOut,
+        ];
+      }
+
+      await execFileAsync('ffmpeg', args, { timeout: 45_000 });
 
       if (!fs.existsSync(tempOut)) throw new Error('FFmpeg no generó el archivo');
 
       const sticker = fs.readFileSync(tempOut);
       await sock.sendMessage(remoteJid, { sticker });
-
-      fs.unlinkSync(tempIn);
-      fs.unlinkSync(tempOut);
     } catch (err) {
-      await sock.sendMessage(remoteJid, { text: `❌ Error creando sticker: ${err.message}` });
+      await sock.sendMessage(remoteJid, { text: `❌ Error: ${err.message}` });
+    } finally {
       try { fs.unlinkSync(tempIn); } catch {}
       try { fs.unlinkSync(tempOut); } catch {}
     }

@@ -5,6 +5,10 @@ import config from '../config/index.js';
 import logger from '../utils/logger.js';
 import db from '../services/database/index.js';
 import { react, defaultReactions } from '../utils/reactions.js';
+import { findSecretoByReply } from '../services/secreto.js';
+import { getUser, updateUser } from '../services/database/users.js';
+import { saveEconomyFile } from '../services/database/economyFile.js';
+import { addHistory } from '../services/economy/history.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -178,6 +182,30 @@ export class MessageHandler {
       const sender = isFromMe ? sock.user.id : (msg.key.participant || remoteJid);
       const text = this.extractText(msg.message);
 
+      // Interceptar respuestas a secretos (antes del prefijo)
+      const quoted = this.extractQuoted(msg);
+      if (quoted?.stanzaId && !text.startsWith(this.prefix)) {
+        const secreto = findSecretoByReply(quoted.stanzaId);
+        if (secreto && secreto.from) {
+          const replyText = text || '[media]';
+          const COST = 100;
+          const user = getUser(secreto.from);
+          if ((user.wallet || 0) >= COST) {
+            updateUser(secreto.from, { wallet: user.wallet - COST });
+            saveEconomyFile();
+            addHistory(secreto.from, 'secreto-respuesta', -COST, 'respuesta a secreto');
+            await sock.sendMessage(secreto.from, {
+              text: `📨 *Respuesta a tu secreto:*\n\n${replyText}`,
+            }).catch(() => {});
+          } else {
+            await sock.sendMessage(secreto.from, {
+              text: `⚠️ Alguien respondió a tu secreto pero no tienes $${COST} para recibirla.`,
+            }).catch(() => {});
+          }
+          continue;
+        }
+      }
+
       if (!text.startsWith(this.prefix)) continue;
 
       if (this.isDuplicate(msg)) {
@@ -192,6 +220,27 @@ export class MessageHandler {
       // Reacción inicial
       const reactEmoji = command.react || defaultReactions[name.toLowerCase()] || defaultReactions[command.category] || defaultReactions.default;
       await react(sock, msg, reactEmoji);
+
+      if (command.category === 'admin') {
+        const isOwner = config.owner?.number && sender.includes(config.owner.number.replace(/\D/g, ''));
+        if (!isOwner && isGroup) {
+          try {
+            const meta = await sock.groupMetadata(remoteJid);
+            const participant = meta.participants.find(p => p.id === sender);
+            const isAdmin = participant?.admin === 'admin' || participant?.admin === 'superadmin';
+            if (!isAdmin) {
+              await sock.sendMessage(remoteJid, { text: '🚫 Solo admins del grupo.' });
+              continue;
+            }
+          } catch {
+            await sock.sendMessage(remoteJid, { text: '🚫 No se pudo verificar permisos.' });
+            continue;
+          }
+        } else if (!isOwner && !isGroup) {
+          await sock.sendMessage(remoteJid, { text: '🚫 Solo el propietario.' });
+          continue;
+        }
+      }
 
       if (command.category === 'nsfw' && isGroup) {
         const group = db.prepare('SELECT nsfw FROM groups WHERE jid = ?').get(remoteJid);

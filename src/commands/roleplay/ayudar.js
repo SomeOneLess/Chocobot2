@@ -3,7 +3,7 @@ import { sendInteraction } from '../../services/roleplay/interaction.js';
 
 export default {
   name: 'ayudar',
-  aliases: ['help'],
+  aliases: ['ayudame'],
   category: 'roleplay',
   description: 'Interacción: ayudar',
   react: '🆘',

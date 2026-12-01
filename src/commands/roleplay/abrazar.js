@@ -28,18 +28,18 @@ export default {
 
     const clean = (j) => j.split(':')[0].split('@')[0];
     const phrases = [
-    'interactuó con',
-    'le hizo algo a',
-    'se acercó a',
-    'jugó con',
-    'se puso cariñoso/a con',
-    'le dedicó atención a',
-    'compartió un momento con',
-    'se mostró cercano/a con',
-    'le dio cariño a',
-    'se acurrucó con',
-    'le hizo compañía a',
-    'compartió un instante con',
+      'abrazó con fuerza a',
+      'le dio un abrazo cálido a',
+      'envolvió en sus brazos a',
+      'abrazó por detrás a',
+      'le dio un abrazo de oso a',
+      'abrazó suavemente a',
+      'le dio un abrazo reconfortante a',
+      'abrazó con cariño a',
+      'le dio un abrazo largo a',
+      'abrazó protectoramente a',
+      'le dio un abrazo tierno a',
+      'abrazó con amor a',
     ];
     const phrase = phrases[Math.floor(Math.random() * phrases.length)];
     const text = `🤗 @${clean(sender)} ${phrase} @${clean(target)}`;

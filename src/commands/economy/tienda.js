@@ -142,17 +142,13 @@ export default {
     if (item.type === 'sticker') {
       try {
         const query = extra.join(' ').trim();
-        await sock.sendMessage(remoteJid, { text: '⏳ Buscando un GIF y creando tu sticker...' });
         const gif = await fetchStickerGif({ query });
         const sticker = await gifToSticker(gif.buffer, { maxSeconds: config.sticker?.maxDurationSec ?? 10 });
         await sock.sendMessage(remoteJid, { sticker });
-        if (gif.ignoredQuery) {
-          await sock.sendMessage(remoteJid, { text: 'ℹ️ La búsqueda por texto necesita GIPHY_API_KEY; se usó un GIF aleatorio.' });
-        }
       } catch (err) {
         console.error('tienda/sticker error:', err.message);
         refund(sender, item.price, 'reembolso sticker');
-        await sock.sendMessage(remoteJid, { text: `❌ No se pudo crear el sticker: ${err.message}. Se te devolvieron $${item.price}.` }).catch(() => {});
+        await sock.sendMessage(remoteJid, { text: `❌ No se pudo crear el sticker. Se te devolvieron $${item.price}.` }).catch(() => {});
       }
       return;
     }
@@ -218,9 +214,11 @@ export default {
           await sock.sendMessage(remoteJid, { audio, mimetype: 'audio/ogg; codecs=opus', ptt: true });
           fs.unlinkSync(mp3Path);
           fs.unlinkSync(oggPath);
+          return;
         } catch {}
       }
-      await sock.sendMessage(remoteJid, { text: `🔊 ${item.name}` });
+      await sock.sendMessage(remoteJid, { text: '❌ No se pudo enviar el sonido.' });
+      refund(sender, item.price, 'reembolso sonido');
       return;
     }
 

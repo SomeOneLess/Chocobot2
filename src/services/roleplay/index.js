@@ -48,6 +48,31 @@ export async function getGif(name, kind = 'sfw') {
   const action = kind === 'nsfw' ? nsfwActions[name] : (sfwActions[name] || name);
   if (!action) return null;
 
+  // Priorizar Giphy si hay API key
+  if (config.apis?.giphy) {
+    try {
+      const query = action;
+      const params = new URLSearchParams({
+        api_key: config.apis.giphy,
+        q: query,
+        limit: '10',
+        rating: kind === 'nsfw' ? 'r' : 'g',
+      });
+      const res = await fetch(`https://api.giphy.com/v1/gifs/search?${params}`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const gifs = data.data || [];
+        if (gifs.length) {
+          const pick = gifs[Math.floor(Math.random() * Math.min(5, gifs.length))];
+          return pick.images?.original?.url || pick.images?.downsized?.url || null;
+        }
+      }
+    } catch {}
+  }
+
+  // Fallback a proveedores existentes
   const order = [configured, ...Object.keys(providers)]
     .filter((p, i, arr) => providers[p] && arr.indexOf(p) === i);
 

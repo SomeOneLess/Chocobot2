@@ -14,10 +14,8 @@ export default {
   reactSuccess: '✅',
   async execute({ sock, remoteJid, args, sender }) {
     const isPremium = hasActivePremium(sender);
-    const user = getUser(sender);
-
-    if (!isPremium && (user.wallet || 0) < COST) {
-      await sock.sendMessage(remoteJid, { text: `Necesitas $${COST} para usar .ia. (Premium: gratis)` });
+    if (!isPremium) {
+      await sock.sendMessage(remoteJid, { text: '👑 El comando .ia es exclusivo de Premium.' });
       return;
     }
 
@@ -25,12 +23,6 @@ export default {
     if (!query) {
       await sock.sendMessage(remoteJid, { text: 'Uso: .ia <pregunta>' });
       return;
-    }
-
-    if (!isPremium) {
-      updateUser(sender, { wallet: user.wallet - COST });
-      saveEconomyFile();
-      addHistory(sender, 'ia', -COST, 'consulta IA');
     }
 
     try {
