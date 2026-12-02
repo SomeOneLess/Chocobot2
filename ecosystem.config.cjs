@@ -1,8 +1,10 @@
+const path = require('path');
+
 module.exports = {
   apps: [
     {
       name: 'Chocobot',
-      script: './src/index.js',
+      script: path.resolve(__dirname, 'src/index.js'),
       cwd: __dirname,
       instances: 1,
       exec_mode: 'fork',
