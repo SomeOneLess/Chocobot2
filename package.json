@@ -17,7 +17,7 @@
   "author": "Chocobot 2.0",
   "license": "ISC",
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@whiskeysockets/baileys": "^6.7.18",
     "better-sqlite3": "^11.6.0",
     "dotenv": "^16.4.5",
     "fluent-ffmpeg": "^2.1.3",
