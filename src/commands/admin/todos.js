@@ -4,19 +4,15 @@ export default {
   category: 'admin',
   description: 'Menciona a todos sin mostrar las etiquetas (hidetag)',
   react: '📢',
-  async execute({ sock, remoteJid, args, isGroup }) {
+  async execute({ sock, remoteJid, args, isGroup, groupMeta }) {
     if (!isGroup) {
       await sock.sendMessage(remoteJid, { text: 'Solo funciona en grupos.' });
-      return;
+      return false;
     }
-
-    const metadata = await sock.groupMetadata(remoteJid);
-    const participants = metadata.participants.map(p => p.id);
-    const text = args.join(' ') || '📢 Atención a todos';
-
+    const metadata = await groupMeta(remoteJid);
     await sock.sendMessage(remoteJid, {
-      text,
-      mentions: participants,
+      text: args.join(' ') || '📢 Atención a todos',
+      mentions: metadata.participants.map((p) => p.id),
     });
   },
 };

@@ -1,5 +1,5 @@
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
+import { applyDelta, parseAmount } from '../../services/economy/history.js';
 
 export default {
   name: 'dados',
@@ -7,30 +7,27 @@ export default {
   category: 'juegos',
   description: 'Dos dados. Apuesta a la suma (2-12). Acierto x5',
   react: '🎲',
-  async execute({ sock, remoteJid, sender, args, msg }) {
-    const amount = parseInt(args[0], 10);
+  async execute({ sock, remoteJid, sender, args }) {
+    const wallet = getUser(sender).wallet || 0;
+    const amount = parseAmount(args[0], wallet);
     const guess = parseInt(args[1], 10);
-    if (!amount || amount <= 0 || !guess || guess < 2 || guess > 12) {
-      await sock.sendMessage(remoteJid, { text: 'Uso: .dados <cantidad> <suma 2-12>' }, { quoted: msg });
-      return;
+    if (!amount || !Number.isInteger(guess) || guess < 2 || guess > 12) {
+      await sock.sendMessage(remoteJid, { text: 'Uso: .dados <cantidad|todo> <suma 2-12>' });
+      return false;
     }
-    const user = getUser(sender);
-    if ((user.wallet || 0) < amount) {
-      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' }, { quoted: msg });
-      return;
+    if (wallet < amount) {
+      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' });
+      return false;
     }
 
     const d1 = Math.floor(Math.random() * 6) + 1;
     const d2 = Math.floor(Math.random() * 6) + 1;
     const total = d1 + d2;
     const win = total === guess;
-    const net = win ? amount * 4 : -amount;
-
-    updateUser(sender, { wallet: user.wallet + net });
-    saveEconomyFile();
+    applyDelta(sender, win ? amount * 4 : -amount, 'juego', 'dados');
 
     await sock.sendMessage(remoteJid, {
       text: `🎲 ${d1} + ${d2} = *${total}*\n${win ? `¡Acertaste! Ganaste *$${amount * 5}*!` : `Perdiste *$${amount}*`}`,
-    }, { quoted: msg });
+    });
   },
 };

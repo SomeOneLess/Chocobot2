@@ -1,4 +1,6 @@
 import db from '../../services/database/index.js';
+import { resolveTarget } from '../../utils/target.js';
+import { jidNumber } from '../../utils/jid.js';
 
 export default {
   name: 'mute',
@@ -6,26 +8,39 @@ export default {
   category: 'admin',
   description: 'Silencia a un usuario (sus mensajes se eliminan)',
   react: '🔇',
-  async execute({ sock, remoteJid, args, mentions, quoted, isGroup }) {
-    if (!isGroup) return sock.sendMessage(remoteJid, { text: 'Solo en grupos.' });
+  async execute({ sock, remoteJid, args, mentions, quoted, isGroup, handler }) {
+    if (!isGroup) {
+      await sock.sendMessage(remoteJid, { text: 'Solo en grupos.' });
+      return false;
+    }
     const mode = (args[0] || '').toLowerCase();
-    const target = mentions?.[0] || quoted?.participant;
+    const target = resolveTarget({ mentions, quoted });
     if (!target || !['on', 'off'].includes(mode)) {
       await sock.sendMessage(remoteJid, { text: 'Uso: .mute on/off @usuario (o cita)' });
-      return;
+      return false;
     }
-    const group = db.prepare('SELECT muted FROM groups WHERE jid = ?').get(remoteJid) || { muted: '[]' };
-    let muted = JSON.parse(group.muted || '[]');
-    const clean = target.split('@')[0];
+    const row = db.prepare('SELECT muted FROM groups WHERE jid = ?').get(remoteJid);
+    let muted = [];
+    try { muted = JSON.parse(row?.muted || '[]'); } catch {}
+    if (!Array.isArray(muted)) muted = [];
+
+    const num = jidNumber(target);
     if (mode === 'on') {
-      if (!muted.includes(clean)) muted.push(clean);
+      if (!muted.includes(num)) muted.push(num);
     } else {
-      muted = muted.filter(m => m !== clean);
+      muted = muted.filter((m) => m !== num);
     }
     db.prepare(`
       INSERT INTO groups (jid, muted) VALUES (?, ?)
       ON CONFLICT(jid) DO UPDATE SET muted = excluded.muted
     `).run(remoteJid, JSON.stringify(muted));
-    await sock.sendMessage(remoteJid, { text: mode === 'on' ? `🔇 @${clean} silenciado` : `🔊 @${clean} desilenciado`, mentions: [target] });
+    handler?.invalidateMuteCache(remoteJid);
+
+    await sock.sendMessage(remoteJid, {
+      text: mode === 'on'
+        ? `🔇 @${num} silenciado (el bot debe ser admin para borrar sus mensajes)`
+        : `🔊 @${num} desilenciado`,
+      mentions: [target],
+    });
   },
 };

@@ -1,25 +1,38 @@
-import fs from 'fs';
 import path from 'path';
 import config from '../../config/index.js';
+import logger from '../../utils/logger.js';
+import { writeJsonAtomic } from '../../utils/fsx.js';
 import { exportEconomy } from './users.js';
 
 const ECONOMY_FILE = path.join(config.paths.data, 'economia.json');
+const DEBOUNCE_MS = 2000;
 
-export function saveEconomyFile() {
+let timer = null;
+let dirty = false;
+
+/** Escribe economia.json ya mismo (se llama al apagar el bot). */
+export function flushEconomyFile() {
+  if (timer) { clearTimeout(timer); timer = null; }
+  if (!dirty) return;
+  dirty = false;
   try {
-    const data = exportEconomy();
-    fs.writeFileSync(ECONOMY_FILE, JSON.stringify(data, null, 2), 'utf-8');
+    writeJsonAtomic(ECONOMY_FILE, exportEconomy());
   } catch (err) {
-    console.error('Error guardando economia.json:', err.message);
+    logger.warn({ err }, 'Error guardando economia.json');
   }
 }
 
-export function loadEconomyFile() {
-  if (!fs.existsSync(ECONOMY_FILE)) return;
-  try {
-    const raw = fs.readFileSync(ECONOMY_FILE, 'utf-8');
-    const data = JSON.parse(raw);
-    // Opcional: sincronizar de vuelta a SQLite si se edita manualmente
-    console.log(`economia.json cargado (${data.length} usuarios)`);
-  } catch {}
+/**
+ * Marca la economía como modificada. La escritura se agrupa (debounce): antes se
+ * reescribía el archivo completo en CADA comando, lo que escala mal con muchos usuarios.
+ * La fuente de verdad es SQLite; este JSON es solo un respaldo legible.
+ */
+export function saveEconomyFile() {
+  dirty = true;
+  if (timer) return;
+  timer = setTimeout(flushEconomyFile, DEBOUNCE_MS);
+  timer.unref?.();
 }
+
+/** Compatibilidad: ya no se carga nada desde el JSON (SQLite es la fuente de verdad). */
+export function loadEconomyFile() {}

@@ -14,8 +14,8 @@ export default {
     }
     let text = '*📜 Últimos movimientos*\n\n';
     for (const h of list) {
-      const sign = h.monto >= 0 ? '+' : '';
-      text += `${sign}$${h.monto} — ${h.detalle || h.tipo}\n`;
+      const sign = h.monto >= 0 ? '+' : '-';
+      text += `${sign}$${Math.abs(h.monto)} — ${h.detalle || h.tipo}\n`;
     }
     await sock.sendMessage(remoteJid, { text });
   },

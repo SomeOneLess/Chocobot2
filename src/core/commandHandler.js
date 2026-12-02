@@ -6,65 +6,92 @@ import logger from '../utils/logger.js';
 import db from '../services/database/index.js';
 import { react, defaultReactions } from '../utils/reactions.js';
 import { findSecretoByReply } from '../services/secreto.js';
-import { getUser, updateUser } from '../services/database/users.js';
-import { saveEconomyFile } from '../services/database/economyFile.js';
-import { addHistory } from '../services/economy/history.js';
+import { applyDelta } from '../services/economy/history.js';
+import { jidNumber, normalizeJid, sameNumber } from '../utils/jid.js';
+import { extractText, getContextInfo, pickMedia, unwrapMessage } from '../utils/message.js';
+import { withTimeout } from '../utils/async.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const MAX_MESSAGE_AGE_MS = 180_000;   // 3 minutos
 const DEDUP_TTL_MS = 10 * 60_000;     // > ventana de antigüedad
+const COMMAND_TIMEOUT_MS = 5 * 60_000;
+const MUTE_CACHE_MS = 30_000;
+const SECRETO_REPLY_COST = 100;
+
+/** Envuelve el socket para que toda respuesta cite el mensaje original (sin copiar el socket). */
+function withQuote(sock, msg) {
+  return new Proxy(sock, {
+    get(target, prop) {
+      if (prop === 'sendMessage') {
+        return (jid, content, options = {}) => {
+          const quotable = !(content && ('delete' in content || 'react' in content || 'edit' in content));
+          return target.sendMessage(jid, content, quotable ? { quoted: msg, ...options } : options);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
 
 export class MessageHandler {
   constructor() {
     this.prefix = config.prefix;
     this.commands = new Map();
     this.processed = new Map();
+    this.rate = new Map();
+    this.muteCache = new Map();
 
-    db.exec(`CREATE TABLE IF NOT EXISTS processed_messages (
-      key TEXT PRIMARY KEY,
-      ts INTEGER NOT NULL
-    )`);
     this.stmtInsertProcessed = db.prepare('INSERT OR IGNORE INTO processed_messages (key, ts) VALUES (?, ?)');
+    this.stmtDeleteProcessed = db.prepare('DELETE FROM processed_messages WHERE ts < ?');
+    this.stmtMuted = db.prepare('SELECT muted FROM groups WHERE jid = ?');
+    this.stmtNsfw = db.prepare('SELECT nsfw FROM groups WHERE jid = ?');
+
     this.cleanupProcessed();
     this.cleanupTimer = setInterval(() => this.cleanupProcessed(), 60_000);
     this.cleanupTimer.unref?.();
   }
 
+  // ───────────────────────── carga de comandos ─────────────────────────
+
   async loadCommands() {
-    const commandsDir = path.join(__dirname, '../commands');
-    const files = this.getJsFiles(commandsDir);
+    const files = this.getJsFiles(path.join(__dirname, '../commands')).sort();
+    const loaded = [];
 
     for (const file of files) {
       try {
         const mod = await import(pathToFileURL(file).href);
-        const cmd = mod.default;
-        if (Array.isArray(cmd)) {
-          for (const c of cmd) {
-            if (c?.name && typeof c.execute === 'function') {
-              this.commands.set(c.name.toLowerCase(), c);
-              if (Array.isArray(c.aliases)) {
-                for (const alias of c.aliases) this.commands.set(alias.toLowerCase(), c);
-              }
-              logger.info(`Comando cargado: ${c.name}`);
-            }
+        const list = Array.isArray(mod.default) ? mod.default : [mod.default];
+        for (const cmd of list) {
+          if (cmd && typeof cmd.name === 'string' && typeof cmd.execute === 'function') {
+            loaded.push({ cmd, file });
           }
-        } else if (cmd?.name && typeof cmd.execute === 'function') {
-          this.commands.set(cmd.name.toLowerCase(), cmd);
-          if (Array.isArray(cmd.aliases)) {
-            for (const alias of cmd.aliases) {
-              this.commands.set(alias.toLowerCase(), cmd);
-            }
-          }
-          logger.info(`Comando cargado: ${cmd.name}`);
+          // Archivos sin export default de comando (módulos auxiliares) se ignoran sin ruido.
         }
       } catch (err) {
         logger.error({ err, file }, 'Error cargando comando');
       }
     }
 
-    logger.info(`Total de comandos: ${this.commands.size}`);
+    this.commands.clear();
+    // Primero los nombres, luego los alias: un alias nunca pisa a un comando real.
+    for (const { cmd, file } of loaded) {
+      const key = cmd.name.toLowerCase();
+      if (this.commands.has(key)) logger.warn({ file }, `Comando duplicado ignorado: ${key}`);
+      else this.commands.set(key, cmd);
+    }
+    for (const { cmd } of loaded) {
+      for (const alias of Array.isArray(cmd.aliases) ? cmd.aliases : []) {
+        const key = String(alias).toLowerCase();
+        if (this.commands.has(key)) {
+          if (this.commands.get(key) !== cmd) logger.warn(`Alias "${key}" de ${cmd.name} ignorado (ya existe)`);
+        } else {
+          this.commands.set(key, cmd);
+        }
+      }
+    }
+    logger.info(`Comandos cargados: ${loaded.length} (${this.commands.size} nombres incluyendo alias)`);
   }
 
   getJsFiles(dir) {
@@ -78,13 +105,18 @@ export class MessageHandler {
     return results;
   }
 
+  // ───────────────────────── mantenimiento ─────────────────────────
+
   cleanupProcessed() {
-    const limit = Date.now() - DEDUP_TTL_MS;
-    for (const [k, t] of this.processed) {
-      if (t < limit) this.processed.delete(k);
+    const now = Date.now();
+    const limit = now - DEDUP_TTL_MS;
+    for (const [k, t] of this.processed) if (t < limit) this.processed.delete(k);
+    for (const [k, list] of this.rate) {
+      if (!list.length || now - list[list.length - 1] > config.rateLimit.windowMs) this.rate.delete(k);
     }
+    for (const [k, v] of this.muteCache) if (now - v.ts > MUTE_CACHE_MS) this.muteCache.delete(k);
     try {
-      db.prepare('DELETE FROM processed_messages WHERE ts < ?').run(limit);
+      this.stmtDeleteProcessed.run(limit);
     } catch (err) {
       logger.warn({ err }, 'No se pudo limpiar processed_messages');
     }
@@ -96,13 +128,41 @@ export class MessageHandler {
     const now = Date.now();
     this.processed.set(key, now);
     try {
-      const r = this.stmtInsertProcessed.run(key, now);
-      if (r.changes === 0) return true;
+      if (this.stmtInsertProcessed.run(key, now).changes === 0) return true;
     } catch (err) {
       logger.warn({ err }, 'No se pudo registrar el mensaje procesado');
     }
     return false;
   }
+
+  isRateLimited(sender) {
+    const { maxCommands, windowMs } = config.rateLimit;
+    const now = Date.now();
+    const list = (this.rate.get(sender) || []).filter((t) => now - t < windowMs);
+    list.push(now);
+    this.rate.set(sender, list);
+    return list.length > maxCommands;
+  }
+
+  invalidateMuteCache(groupJid) {
+    this.muteCache.delete(groupJid);
+  }
+
+  getMutedList(groupJid) {
+    const now = Date.now();
+    const hit = this.muteCache.get(groupJid);
+    if (hit && now - hit.ts < MUTE_CACHE_MS) return hit.list;
+    let list = [];
+    try {
+      const row = this.stmtMuted.get(groupJid);
+      list = JSON.parse(row?.muted || '[]');
+      if (!Array.isArray(list)) list = [];
+    } catch {}
+    this.muteCache.set(groupJid, { list, ts: now });
+    return list;
+  }
+
+  // ───────────────────────── extracción de datos ─────────────────────────
 
   getMessageTimeMs(msg) {
     let ts = msg.messageTimestamp;
@@ -112,180 +172,176 @@ export class MessageHandler {
     return ts > 1e12 ? ts : ts * 1000;
   }
 
-  extractText(message) {
-    if (!message) return '';
-    return (
-      message.conversation ||
-      message.extendedTextMessage?.text ||
-      message.imageMessage?.caption ||
-      message.videoMessage?.caption ||
-      ''
-    ).trim();
-  }
-
-  extractMentions(msg) {
-    const ctx = msg.message?.extendedTextMessage?.contextInfo ||
-                msg.message?.imageMessage?.contextInfo ||
-                msg.message?.videoMessage?.contextInfo ||
-                msg.message?.stickerMessage?.contextInfo;
-    return ctx?.mentionedJid || [];
+  extractMentions(content) {
+    const list = getContextInfo(content)?.mentionedJid;
+    return Array.isArray(list) ? list.map(normalizeJid) : [];
   }
 
   extractQuoted(msg) {
-    const unwrapped = msg.message || {};
-    const ctx =
-      unwrapped.extendedTextMessage?.contextInfo ||
-      unwrapped.imageMessage?.contextInfo ||
-      unwrapped.videoMessage?.contextInfo ||
-      unwrapped.stickerMessage?.contextInfo ||
-      unwrapped.documentMessage?.contextInfo ||
-      null;
-
+    const ctx = getContextInfo(msg.message);
     if (!ctx?.quotedMessage) return null;
-
     return {
-      message: ctx.quotedMessage,
-      participant: ctx.participant || null,
+      message: unwrapMessage(ctx.quotedMessage),
+      participant: ctx.participant ? normalizeJid(ctx.participant) : null,
       stanzaId: ctx.stanzaId || null,
       key: ctx.stanzaId
-        ? {
-            remoteJid: msg.key.remoteJid,
-            id: ctx.stanzaId,
-            fromMe: false,
-            participant: ctx.participant,
-          }
+        ? { remoteJid: msg.key.remoteJid, id: ctx.stanzaId, fromMe: false, participant: ctx.participant }
         : null,
     };
   }
 
-  extractMedia(msg) {
-    const m = msg.message || {};
-    if (m.imageMessage) return { type: 'image', message: m.imageMessage };
-    if (m.videoMessage) return { type: 'video', message: m.videoMessage };
-    if (m.stickerMessage) return { type: 'sticker', message: m.stickerMessage };
-    if (m.documentMessage) return { type: 'document', message: m.documentMessage };
-    return null;
+  resolveSender(sock, key, isGroup) {
+    if (key.fromMe) return normalizeJid(sock.user?.id);
+    // En grupos/chats con direccionamiento LID, Baileys puede traer el número real en campos alternativos.
+    const raw = isGroup
+      ? (key.participantPn || key.participantAlt || key.participant || key.remoteJid)
+      : (key.senderPn || key.remoteJidAlt || key.remoteJid);
+    return normalizeJid(raw);
   }
 
-  async handleMessages(sock, m) {
-    if (m.type !== 'notify' || !m.messages) return;
+  isOwner(sender, isFromMe = false) {
+    return isFromMe || (Boolean(config.owner.number) && sameNumber(sender, config.owner.number));
+  }
 
-    for (const msg of m.messages) {
-      if (!msg?.message || !msg.key?.remoteJid || msg.key.remoteJid === 'status@broadcast') continue;
+  async isGroupAdmin(groupMeta, groupJid, sender) {
+    const meta = await groupMeta(groupJid);
+    const p = meta.participants.find((x) =>
+      sameNumber(x.id, sender) || sameNumber(x.phoneNumber, sender) || sameNumber(x.jid, sender));
+    return p?.admin === 'admin' || p?.admin === 'superadmin';
+  }
 
-      const msgTime = this.getMessageTimeMs(msg);
-      if (!msgTime || Date.now() - msgTime > MAX_MESSAGE_AGE_MS) continue;
+  // ───────────────────────── procesamiento ─────────────────────────
 
-      const remoteJid = msg.key.remoteJid;
-      const isGroup = remoteJid.endsWith('@g.us');
-      const isFromMe = msg.key.fromMe;
-      const sender = isFromMe ? sock.user.id : (msg.key.participant || remoteJid);
-      const text = this.extractText(msg.message);
-
-      // Interceptar respuestas a secretos (antes del prefijo)
-      const quoted = this.extractQuoted(msg);
-      if (quoted?.stanzaId && !text.startsWith(this.prefix)) {
-        const secreto = findSecretoByReply(quoted.stanzaId);
-        if (secreto && secreto.from) {
-          const replyText = text || '[media]';
-          const COST = 100;
-          const user = getUser(secreto.from);
-          if ((user.wallet || 0) >= COST) {
-            updateUser(secreto.from, { wallet: user.wallet - COST });
-            saveEconomyFile();
-            addHistory(secreto.from, 'secreto-respuesta', -COST, 'respuesta a secreto');
-            await sock.sendMessage(secreto.from, {
-              text: `📨 *Respuesta a tu secreto:*\n\n${replyText}`,
-            }).catch(() => {});
-          } else {
-            await sock.sendMessage(secreto.from, {
-              text: `⚠️ Alguien respondió a tu secreto pero no tienes $${COST} para recibirla.`,
-            }).catch(() => {});
-          }
-          continue;
-        }
-      }
-
-      if (!text.startsWith(this.prefix)) continue;
-
-      if (this.isDuplicate(msg)) {
-        logger.debug(`Mensaje duplicado omitido: ${msg.key.id}`);
-        continue;
-      }
-
-      const [name, ...args] = text.slice(this.prefix.length).trim().split(/\s+/);
-      const command = this.commands.get(name.toLowerCase());
-      if (!command) continue;
-
-      // Reacción inicial
-      const reactEmoji = command.react || defaultReactions[name.toLowerCase()] || defaultReactions[command.category] || defaultReactions.default;
-      await react(sock, msg, reactEmoji);
-
-      if (command.category === 'admin') {
-        const isOwner = config.owner?.number && sender.includes(config.owner.number.replace(/\D/g, ''));
-        if (!isOwner && isGroup) {
-          try {
-            const meta = await sock.groupMetadata(remoteJid);
-            const participant = meta.participants.find(p => p.id === sender);
-            const isAdmin = participant?.admin === 'admin' || participant?.admin === 'superadmin';
-            if (!isAdmin) {
-              await sock.sendMessage(remoteJid, { text: '🚫 Solo admins del grupo.' });
-              continue;
-            }
-          } catch {
-            await sock.sendMessage(remoteJid, { text: '🚫 No se pudo verificar permisos.' });
-            continue;
-          }
-        } else if (!isOwner && !isGroup) {
-          await sock.sendMessage(remoteJid, { text: '🚫 Solo el propietario.' });
-          continue;
-        }
-      }
-
-      if (command.category === 'nsfw' && isGroup) {
-        const group = db.prepare('SELECT nsfw FROM groups WHERE jid = ?').get(remoteJid);
-        if (!group?.nsfw) {
-          await sock.sendMessage(remoteJid, { text: config.messages.nsfwDisabled });
-          await react(sock, msg, '🚫');
-          continue;
-        }
-      }
-
+  async handleMessages(sock, upsert, extras = {}) {
+    if (upsert?.type !== 'notify' || !Array.isArray(upsert.messages)) return;
+    for (const raw of upsert.messages) {
       try {
-        // Wrapper que fuerza la cita del mensaje original en todas las respuestas
-        const quotedSock = {
-          ...sock,
-          sendMessage: (jid, content, options = {}) => {
-            return sock.sendMessage(jid, content, { quoted: msg, ...options });
-          },
-        };
-
-        await command.execute({
-          sock: quotedSock,
-          msg,
-          remoteJid,
-          sender,
-          isGroup,
-          isFromMe,
-          args,
-          mentions: this.extractMentions(msg),
-          quoted: this.extractQuoted(msg),
-          media: this.extractMedia(msg),
-          prefix: this.prefix,
-          config,
-          db,
-          commands: this.commands,
-          handler: this,
-          react: (emoji) => react(sock, msg, emoji),
-        });
-
-        // Reacción de éxito
-        await react(sock, msg, command.reactSuccess || defaultReactions.success);
+        await this.handleOne(sock, raw, extras);
       } catch (err) {
-        logger.error({ err, command: name }, 'Error ejecutando comando');
-        await sock.sendMessage(remoteJid, { text: config.messages.error }).catch(() => {});
-        await react(sock, msg, defaultReactions.error);
+        logger.error({ err, id: raw?.key?.id }, 'Error procesando un mensaje');
       }
     }
+  }
+
+  async handleOne(sock, raw, extras) {
+    if (!raw?.message || !raw.key?.remoteJid) return;
+    const remoteJid = raw.key.remoteJid;
+    if (remoteJid === 'status@broadcast' || remoteJid.endsWith('@broadcast') || remoteJid.endsWith('@newsletter')) return;
+
+    const msgTime = this.getMessageTimeMs(raw);
+    if (!msgTime || Date.now() - msgTime > MAX_MESSAGE_AGE_MS) return;
+
+    const content = unwrapMessage(raw.message);
+    if (content.protocolMessage) return;
+    const msg = { ...raw, message: content };
+
+    const isGroup = remoteJid.endsWith('@g.us');
+    const isFromMe = Boolean(raw.key.fromMe);
+    const sender = this.resolveSender(sock, raw.key, isGroup);
+    const text = extractText(content);
+    const groupMeta = extras.groupMeta || ((jid) => sock.groupMetadata(jid));
+
+    // Usuarios silenciados: se borra su mensaje (requiere que el bot sea admin)
+    if (isGroup && !isFromMe) {
+      const muted = this.getMutedList(remoteJid);
+      if (muted.length && muted.includes(jidNumber(sender))) {
+        await sock.sendMessage(remoteJid, { delete: raw.key }).catch(() => {});
+        return;
+      }
+    }
+
+    // Respuestas a secretos (antes del prefijo)
+    const quoted = this.extractQuoted(msg);
+    if (!isGroup && !isFromMe && quoted?.stanzaId && !text.startsWith(this.prefix)) {
+      if (await this.handleSecretoReply(sock, quoted, text)) return;
+    }
+
+    if (!text.startsWith(this.prefix)) return;
+
+    const isOwner = this.isOwner(sender, isFromMe);
+    if (!isOwner && this.isRateLimited(sender)) return;
+
+    if (this.isDuplicate(msg)) {
+      logger.debug(`Mensaje duplicado omitido: ${raw.key.id}`);
+      return;
+    }
+
+    const [name = '', ...args] = text.slice(this.prefix.length).trim().split(/\s+/);
+    const command = this.commands.get(name.toLowerCase());
+    if (!command) return;
+    const category = command.category || 'general';
+    const reactTo = (emoji) => react(sock, msg, emoji);
+
+    await reactTo(command.react || defaultReactions[name.toLowerCase()] || defaultReactions[category] || defaultReactions.default);
+
+    if (category === 'admin' && !isOwner) {
+      if (!isGroup) {
+        await sock.sendMessage(remoteJid, { text: '🚫 Solo el propietario.' }, { quoted: msg });
+        return;
+      }
+      let allowed = false;
+      try {
+        allowed = await this.isGroupAdmin(groupMeta, remoteJid, sender);
+      } catch (err) {
+        logger.warn({ err }, 'No se pudo verificar permisos de admin');
+        await sock.sendMessage(remoteJid, { text: '🚫 No se pudo verificar permisos.' }, { quoted: msg });
+        return;
+      }
+      if (!allowed) {
+        await sock.sendMessage(remoteJid, { text: '🚫 Solo admins del grupo.' }, { quoted: msg });
+        return;
+      }
+    }
+
+    if (category === 'nsfw' && isGroup && !this.stmtNsfw.get(remoteJid)?.nsfw) {
+      await sock.sendMessage(remoteJid, { text: config.messages.nsfwDisabled }, { quoted: msg });
+      await reactTo('🚫');
+      return;
+    }
+
+    try {
+      const result = await withTimeout(command.execute({
+        sock: withQuote(sock, msg),
+        msg,
+        remoteJid,
+        sender,
+        isGroup,
+        isFromMe,
+        isOwner,
+        args,
+        mentions: this.extractMentions(content),
+        quoted,
+        media: pickMedia(content),
+        prefix: this.prefix,
+        config,
+        db,
+        commands: this.commands,
+        handler: this,
+        groupMeta,
+        react: reactTo,
+      }), COMMAND_TIMEOUT_MS, `comando ${name}`);
+
+      // Un comando puede devolver `false` para indicar "no se pudo completar" (uso incorrecto, saldo, etc.)
+      await reactTo(result === false ? '⚠️' : (command.reactSuccess || defaultReactions.success));
+    } catch (err) {
+      logger.error({ err, command: name }, 'Error ejecutando comando');
+      const text = err?.busy ? `⏳ ${err.message}` : config.messages.error;
+      await sock.sendMessage(remoteJid, { text }, { quoted: msg }).catch(() => {});
+      await reactTo(defaultReactions.error);
+    }
+  }
+
+  /** @returns {Promise<boolean>} true si el mensaje era una respuesta a un secreto (ya atendida). */
+  async handleSecretoReply(sock, quoted, text) {
+    const secreto = findSecretoByReply(quoted.stanzaId);
+    if (!secreto?.from) return false;
+    const origin = normalizeJid(secreto.from);
+    const reply = text || '[media]';
+    const charge = applyDelta(origin, -SECRETO_REPLY_COST, 'secreto-respuesta', 'respuesta a secreto');
+    const body = charge.ok
+      ? `📨 *Respuesta a tu secreto:*\n\n${reply}`
+      : `⚠️ Alguien respondió a tu secreto pero no tienes $${SECRETO_REPLY_COST} para recibirla.`;
+    await sock.sendMessage(origin, { text: body }).catch((err) => logger.warn({ err }, 'No se pudo entregar la respuesta del secreto'));
+    return true;
   }
 }

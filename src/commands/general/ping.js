@@ -4,15 +4,12 @@ export default {
   category: 'general',
   description: 'Mide la latencia en un solo mensaje',
   react: '🏓',
-  async execute({ sock, remoteJid, msg }) {
+  async execute({ sock, remoteJid }) {
     const start = Date.now();
-    const sent = await sock.sendMessage(remoteJid, { text: '🏓 Pong...' }, { quoted: msg });
+    const sent = await sock.sendMessage(remoteJid, { text: '🏓 Pong...' });
     const latency = Date.now() - start;
-
-    // Editar el mensaje con la latencia
-    await sock.sendMessage(remoteJid, {
-      text: `🏓 Pong! *${latency}ms*`,
-      edit: sent.key,
-    });
+    if (sent?.key) {
+      await sock.sendMessage(remoteJid, { text: `🏓 Pong! *${latency}ms*`, edit: sent.key });
+    }
   },
 };

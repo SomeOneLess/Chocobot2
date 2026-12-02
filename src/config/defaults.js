@@ -19,12 +19,20 @@ export default {
   logLevel: 'info',
   nodeEnv: 'production',
 
+  // Conexión con WhatsApp (ver src/core/bot.js)
   connection: {
     connectTimeoutMs: 60_000,
     keepAliveIntervalMs: 25_000,
     defaultQueryTimeoutMs: 60_000,
-    reconnectDelayMs: 3_000,
-    maxReconnectAttempts: 10,
+    reconnectBaseMs: 3_000,     // primer reintento
+    reconnectMaxMs: 300_000,    // tope del backoff exponencial (5 min)
+    reconnect405MinMs: 15_000,  // espera mínima tras un 405 (WhatsApp rechaza el cliente)
+  },
+
+  // Anti-flood por usuario: máximo de comandos por ventana
+  rateLimit: {
+    maxCommands: 6,
+    windowMs: 10_000,
   },
 
   economy: {

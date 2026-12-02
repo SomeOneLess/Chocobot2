@@ -1,5 +1,8 @@
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
+import { applyDelta, parseAmount } from '../../services/economy/history.js';
+
+const MINE_CHANCE = 0.25;
+const HOUSE_EDGE = 0.95; // retorno esperado 95% (antes era >100% con 1-4 casillas)
 
 export default {
   name: 'mines',
@@ -7,34 +10,33 @@ export default {
   category: 'juegos',
   description: 'Elige casillas sin mina.',
   react: '💣',
-  async execute({ sock, remoteJid, sender, args, msg }) {
-    const amount = parseInt(args[0], 10);
-    const picks = parseInt(args[1], 10) || 3;
-    if (!amount || amount <= 0 || picks < 1 || picks > 5) {
-      await sock.sendMessage(remoteJid, { text: 'Uso: .mines <cantidad> <casillas>' }, { quoted: msg });
-      return;
+  async execute({ sock, remoteJid, sender, args }) {
+    const wallet = getUser(sender).wallet || 0;
+    const amount = parseAmount(args[0], wallet);
+    const picks = args[1] === undefined ? 3 : parseInt(args[1], 10);
+    if (!amount || !Number.isInteger(picks) || picks < 1 || picks > 5) {
+      await sock.sendMessage(remoteJid, { text: 'Uso: .mines <cantidad|todo> <casillas 1-5>' });
+      return false;
     }
-    const user = getUser(sender);
-    if ((user.wallet || 0) < amount) {
-      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' }, { quoted: msg });
-      return;
+    if (wallet < amount) {
+      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' });
+      return false;
     }
 
     let survived = true;
     for (let i = 0; i < picks; i++) {
-      if (Math.random() < 0.25) { survived = false; break; }
+      if (Math.random() < MINE_CHANCE) { survived = false; break; }
     }
 
-    const multiplier = survived ? 1 + picks * 0.6 : 0;
-    const net = survived ? Math.floor(amount * (multiplier - 1)) : -amount;
-
-    updateUser(sender, { wallet: user.wallet + net });
-    saveEconomyFile();
+    // Multiplicador justo: 0.95 / P(sobrevivir)
+    const multiplier = HOUSE_EDGE / (1 - MINE_CHANCE) ** picks;
+    const payout = Math.floor(amount * multiplier);
+    applyDelta(sender, survived ? payout - amount : -amount, 'juego', 'mines');
 
     await sock.sendMessage(remoteJid, {
       text: survived
-        ? `💎 Sobreviviste. Ganaste *$${Math.floor(amount * multiplier)}*!`
+        ? `💎 Sobreviviste (x${multiplier.toFixed(2)}). Ganaste *$${payout}*!`
         : `💥 Mina. Perdiste *$${amount}*`,
-    }, { quoted: msg });
+    });
   },
 };

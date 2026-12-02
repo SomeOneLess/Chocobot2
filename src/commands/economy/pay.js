@@ -1,5 +1,7 @@
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
+import { parseAmount, transfer } from '../../services/economy/history.js';
+import { resolveTarget } from '../../utils/target.js';
+import { jidNumber } from '../../utils/jid.js';
 
 export default {
   name: 'pay',
@@ -8,23 +10,23 @@ export default {
   description: 'Transfiere dinero a otro usuario',
   react: '💸',
   async execute({ sock, remoteJid, sender, mentions, quoted, args }) {
-    const target = mentions?.[0] || quoted?.participant;
-    const amount = parseInt(args[args.length - 1], 10);
-    if (!target || !amount || amount <= 0) {
-      await sock.sendMessage(remoteJid, { text: 'Uso: .pay @usuario <cantidad> o cita y .pay <cantidad>' });
-      return;
+    // Objetivo: mención, mensaje citado o número en el primer argumento (si hay cantidad aparte).
+    const target = resolveTarget({ mentions, quoted, args: args.length >= 2 ? args : [] });
+    const wallet = getUser(sender).wallet || 0;
+    const amount = parseAmount(args[args.length - 1], wallet);
+    if (!target || !amount) {
+      await sock.sendMessage(remoteJid, { text: 'Uso: .pay @usuario <cantidad|todo> o cita y .pay <cantidad>' });
+      return false;
     }
-    const from = getUser(sender);
-    if ((from.wallet || 0) < amount) {
-      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' });
-      return;
+
+    const res = transfer(sender, target, amount);
+    if (!res.ok) {
+      const text = res.reason === 'self' ? 'No puedes transferirte dinero a ti mismo.' : 'No tienes suficiente dinero.';
+      await sock.sendMessage(remoteJid, { text });
+      return false;
     }
-    const to = getUser(target);
-    updateUser(sender, { wallet: from.wallet - amount });
-    updateUser(target, { wallet: (to.wallet || 0) + amount });
-    saveEconomyFile();
     await sock.sendMessage(remoteJid, {
-      text: `💸 Transferiste *$${amount}* a @${target.split('@')[0]}`,
+      text: `💸 Transferiste *$${amount}* a @${jidNumber(target)}`,
       mentions: [target],
     });
   },

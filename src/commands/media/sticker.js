@@ -1,11 +1,13 @@
 import { downloadMediaMessage } from '@whiskeysockets/baileys';
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import fs from 'fs';
-import path from 'path';
-import config from '../../config/index.js';
+import { execFileAsync, tempPath, safeUnlink } from '../../services/media/ffmpegTools.js';
+import { heavyJobs } from '../../utils/async.js';
+import logger from '../../utils/logger.js';
 
-const execFileAsync = promisify(execFile);
+const MAX_STICKER_BYTES = 900_000;
+const MAX_INPUT_BYTES = 30 * 1024 * 1024;
+
+const SCALE = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
 
 export default {
   name: 'sticker',
@@ -20,66 +22,62 @@ export default {
     try {
       if (media) {
         buffer = await downloadMediaMessage(msg, 'buffer', {});
-        type = media.type || 'image';
+        type = media.type === 'video' || media.type === 'audio' ? media.type : 'image';
       } else if (quoted?.message) {
-        const qMsg = { key: quoted.key || msg.key, message: quoted.message };
-        buffer = await downloadMediaMessage(qMsg, 'buffer', {});
+        buffer = await downloadMediaMessage({ key: quoted.key || msg.key, message: quoted.message }, 'buffer', {});
         if (quoted.message.videoMessage) type = 'video';
         else if (quoted.message.audioMessage) type = 'audio';
-        else type = 'image';
       }
-    } catch {
+    } catch (err) {
+      logger.debug({ err }, 'sticker: descarga falló');
       await sock.sendMessage(remoteJid, { text: '❌ No pude descargar el archivo.' });
-      return;
+      return false;
     }
 
     if (!buffer?.length) {
       await sock.sendMessage(remoteJid, { text: 'Envía o cita una imagen, video o audio con .s' });
-      return;
+      return false;
+    }
+    if (buffer.length > MAX_INPUT_BYTES) {
+      await sock.sendMessage(remoteJid, { text: '❌ El archivo es demasiado grande (máx. 30 MB).' });
+      return false;
     }
 
-    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const tempDir = config.paths.temp;
-    if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
-    const tempIn = path.join(tempDir, `in_${id}`);
-    const tempOut = path.join(tempDir, `out_${id}.webp`);
-
+    const tempIn = tempPath('in', 'bin');
+    const tempOut = tempPath('out', 'webp');
     try {
       fs.writeFileSync(tempIn, buffer);
 
-      const vf = 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-      let args;
-
-      if (type === 'audio') {
-        // Audio: generar waveform visual simple como sticker estático
-        args = [
-          '-y', '-v', 'error', '-i', tempIn,
-          '-filter_complex', `showwavespic=s=512x512:colors=white,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black`,
-          '-frames:v', '1', '-c:v', 'libwebp', '-quality', '75', tempOut,
-        ];
-      } else if (type === 'video') {
-        args = [
-          '-y', '-v', 'error', '-i', tempIn, '-t', '6',
-          '-vf', vf, '-c:v', 'libwebp', '-quality', '70', '-loop', '0', '-an', tempOut,
-        ];
-      } else {
-        args = [
-          '-y', '-v', 'error', '-i', tempIn,
-          '-vf', vf, '-c:v', 'libwebp', '-quality', '75', '-loop', '0', '-an', tempOut,
-        ];
+      // Calidades decrecientes: un sticker animado debe pesar < ~900 KB o WhatsApp lo rechaza.
+      const qualities = type === 'video' ? [60, 40, 25] : [75, 50];
+      let sticker = null;
+      for (const q of qualities) {
+        let args;
+        if (type === 'audio') {
+          args = ['-y', '-v', 'error', '-i', tempIn,
+            '-filter_complex', 'showwavespic=s=512x512:colors=white,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black',
+            '-frames:v', '1', '-c:v', 'libwebp', '-quality', String(q), tempOut];
+        } else if (type === 'video') {
+          args = ['-y', '-v', 'error', '-i', tempIn, '-t', '6', '-vf', `fps=15,${SCALE}`,
+            '-c:v', 'libwebp', '-quality', String(q), '-compression_level', '6', '-loop', '0', '-an', tempOut];
+        } else {
+          args = ['-y', '-v', 'error', '-i', tempIn, '-vf', SCALE, '-c:v', 'libwebp', '-quality', String(q), '-frames:v', '1', '-an', tempOut];
+        }
+        await heavyJobs.run(() => execFileAsync('ffmpeg', args, { timeout: 60_000 }));
+        if (fs.existsSync(tempOut) && fs.statSync(tempOut).size <= MAX_STICKER_BYTES) {
+          sticker = fs.readFileSync(tempOut);
+          break;
+        }
       }
-
-      await execFileAsync('ffmpeg', args, { timeout: 45_000 });
-
-      if (!fs.existsSync(tempOut)) throw new Error('FFmpeg no generó el archivo');
-
-      const sticker = fs.readFileSync(tempOut);
+      if (!sticker) throw new Error('el sticker resultante pesa demasiado');
       await sock.sendMessage(remoteJid, { sticker });
     } catch (err) {
-      await sock.sendMessage(remoteJid, { text: `❌ Error: ${err.message}` });
+      if (err?.busy) throw err;
+      logger.warn({ err: err?.stderr || err?.message }, 'sticker: error');
+      await sock.sendMessage(remoteJid, { text: '❌ No pude crear el sticker con ese archivo.' });
+      return false;
     } finally {
-      try { fs.unlinkSync(tempIn); } catch {}
-      try { fs.unlinkSync(tempOut); } catch {}
+      safeUnlink(tempIn, tempOut);
     }
   },
 };

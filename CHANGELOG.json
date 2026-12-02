@@ -3,5 +3,10 @@
     "id": 1,
     "fecha": "2026-12-01 21:04",
     "cambio": "Corregido import en secreto.js (ruta de config y daily). Creado sistema de log con comando .log. Actualizado help y premium con información vigente."
+  },
+  {
+    "id": 2,
+    "fecha": "2026-12-02 00:00",
+    "cambio": "Corregido error 405 (versión de WhatsApp Web obsoleta) y reconexión robusta. Corregidos exploits de economía (slot, ruleta, mines, crash, pay), inyección en .meme, cobros previos a validar en roleplay/NSFW, mute sin efecto y comandos ignorados en grupos con mensajes temporales."
   }
 ]

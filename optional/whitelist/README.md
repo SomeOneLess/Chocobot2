@@ -19,11 +19,11 @@ En `src/core/commandHandler.js`:
 import { isWhitelisted } from '../commands/admin/whitelist.js';
 ```
 
-Dentro de `handleMessages`, después de obtener el comando:
+Dentro de `handleOne`, después de obtener el comando:
 
 ```js
 if (!['whitelist', 'wl'].includes(name.toLowerCase())) {
-  if (!isWhitelisted(remoteJid)) continue;
+  if (!isWhitelisted(remoteJid)) return;
 }
 ```
 

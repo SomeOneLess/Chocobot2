@@ -11,9 +11,15 @@
     "pm2:stop": "pm2 stop Chocobot",
     "pm2:restart": "pm2 restart Chocobot",
     "pm2:status": "pm2 status Chocobot",
-    "pm2:logs": "pm2 logs Chocobot"
+    "pm2:logs": "pm2 logs Chocobot",
+    "check": "node --check src/index.js"
   },
-  "keywords": ["whatsapp", "bot", "baileys", "chocobot"],
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "baileys",
+    "chocobot"
+  ],
   "author": "Chocobot 2.0",
   "license": "ISC",
   "dependencies": {
@@ -26,5 +32,8 @@
     "pino-pretty": "^13.0.0",
     "qrcode-terminal": "^0.12.0",
     "zod": "^4.1.5"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

@@ -1,24 +1,17 @@
 import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
 import { addPremiumDays } from '../../services/premium/index.js';
-import { addHistory, refund } from '../../services/economy/history.js';
+import { applyDelta, refund } from '../../services/economy/history.js';
 import { fetchStickerGif } from '../../services/gif/index.js';
 import { gifToSticker } from '../../services/media/stickers.js';
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import { execFileAsync, tempPath, safeUnlink } from '../../services/media/ffmpegTools.js';
+import { heavyJobs } from '../../utils/async.js';
+import { numberToJid } from '../../utils/jid.js';
+import logger from '../../utils/logger.js';
 import fs from 'fs';
-import path from 'path';
 import config from '../../config/index.js';
 
-const execAsync = promisify(exec);
-
 const directItems = {
-  sticker: {
-    name: 'Sticker de GIF aleatorio',
-    price: 100,
-    type: 'sticker',
-    emoji: '📦',
-  },
+  sticker: { name: 'Sticker de GIF aleatorio', price: 100, type: 'sticker', emoji: '📦' },
 };
 const legacyAliases = { caja: 'sticker', cajas: 'sticker' };
 
@@ -58,6 +51,21 @@ const soundUrls = {
   wow:     'https://www.myinstants.com/media/sounds/anime-wow-sound-effect.mp3',
 };
 
+async function sendSound(sock, remoteJid, soundKey) {
+  const url = soundUrls[soundKey];
+  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const mp3Path = tempPath('snd', 'mp3');
+  const oggPath = tempPath('snd', 'ogg');
+  try {
+    fs.writeFileSync(mp3Path, Buffer.from(await res.arrayBuffer()));
+    await heavyJobs.run(() => execFileAsync('ffmpeg', ['-y', '-v', 'error', '-i', mp3Path, '-c:a', 'libopus', '-b:a', '64k', oggPath], { timeout: 60_000 }));
+    await sock.sendMessage(remoteJid, { audio: fs.readFileSync(oggPath), mimetype: 'audio/ogg; codecs=opus', ptt: true });
+  } finally {
+    safeUnlink(mp3Path, oggPath);
+  }
+}
+
 export default {
   name: 'tienda',
   aliases: ['shop', 'comprar'],
@@ -71,21 +79,16 @@ export default {
 
     if (!catKey || catKey === 'lista') {
       let text = '*🛒 Tienda*\n\n';
-      for (const [key, it] of Object.entries(directItems)) {
-        text += `${it.emoji} *${key}* — $${it.price} (${it.name})\n`;
-      }
-      for (const [key, cat] of Object.entries(categories)) {
-        text += `${cat.emoji} *${key}* — ${cat.name}\n`;
-      }
+      for (const [key, it] of Object.entries(directItems)) text += `${it.emoji} *${key}* — $${it.price} (${it.name})\n`;
+      for (const [key, cat] of Object.entries(categories)) text += `${cat.emoji} *${key}* — ${cat.name}\n`;
       text += '\n*Precios de interacciones*\n';
-      text += '• Roleplay SFW: $10\n• NSFW: $100\n• .voz: $20\n• .ia: $50\n';
+      text += '• Roleplay SFW: $10\n• NSFW: $100 (Premium 50%)\n• .voz: $20\n• .ia: Premium\n';
       text += '\nUso: .tienda sticker [búsqueda] | .tienda <categoría>';
       await sock.sendMessage(remoteJid, { text });
       return;
     }
 
     let item, extra;
-
     const direct = directItems[catKey];
     if (direct) {
       item = direct;
@@ -95,27 +98,21 @@ export default {
       const category = categories[catKey];
       if (!category) {
         await sock.sendMessage(remoteJid, { text: 'Categoría no encontrada. Usa .tienda' });
-        return;
+        return false;
       }
-
       const itemKey = (args[1] || '').toLowerCase();
       if (!itemKey) {
         let text = `*${category.emoji} ${category.name}*\n\n`;
-        if (catKey === 'premium') {
-          text += 'Beneficios:\n• GIFs en interacciones\n• NSFW al 50%\n• .voz e .ia gratis\n• XP x2\n\n';
-        }
-        for (const [key, it] of Object.entries(category.items)) {
-          text += `• *${key}* — $${it.price} (${it.name})\n`;
-        }
+        if (catKey === 'premium') text += 'Beneficios:\n• GIFs en interacciones\n• NSFW al 50%\n• .voz e .ia gratis\n• XP x2\n\n';
+        for (const [key, it] of Object.entries(category.items)) text += `• *${key}* — $${it.price} (${it.name})\n`;
         text += `\nUso: .tienda ${catKey} <item>`;
         await sock.sendMessage(remoteJid, { text });
         return;
       }
-
       item = category.items[itemKey];
       if (!item) {
         await sock.sendMessage(remoteJid, { text: 'Item no encontrado.' });
-        return;
+        return false;
       }
       extra = args.slice(2);
     }
@@ -123,110 +120,91 @@ export default {
     const user = getUser(sender);
     if ((user.wallet || 0) < item.price) {
       await sock.sendMessage(remoteJid, { text: `Necesitas $${item.price}. Tienes $${user.wallet || 0}.` });
-      return;
+      return false;
     }
 
+    // ── Validaciones previas: NO se cobra si el pedido no es válido ──
+    let anonTarget = null;
+    let anonText = '';
+    let profileUrl = null;
+    if (item.type === 'anonimo') {
+      anonTarget = numberToJid(extra[0]);
+      anonText = extra.slice(1).join(' ').trim();
+      if (!anonTarget || !anonText) {
+        await sock.sendMessage(remoteJid, { text: 'Uso: .tienda servicios anonimo <número> <texto>' });
+        return false;
+      }
+    }
+    if (item.type === 'unwarn' && !(user.warns > 0)) {
+      await sock.sendMessage(remoteJid, { text: 'No tienes warns que quitar.' });
+      return false;
+    }
     if (item.type === 'marco') {
       try {
-        await sock.profilePictureUrl(sender, 'image');
+        profileUrl = await sock.profilePictureUrl(sender, 'image');
       } catch {
         await sock.sendMessage(remoteJid, { text: 'No se pudo obtener tu foto de perfil.' });
-        return;
+        return false;
       }
     }
 
-    updateUser(sender, { wallet: user.wallet - item.price });
-    saveEconomyFile();
-    addHistory(sender, 'tienda', -item.price, item.name);
+    const charge = applyDelta(sender, -item.price, 'tienda', item.name);
+    if (!charge.ok) {
+      await sock.sendMessage(remoteJid, { text: `Necesitas $${item.price}. Tienes $${charge.wallet}.` });
+      return false;
+    }
 
-    if (item.type === 'sticker') {
-      try {
-        const query = extra.join(' ').trim();
-        const gif = await fetchStickerGif({ query });
-        const sticker = await gifToSticker(gif.buffer, { maxSeconds: config.sticker?.maxDurationSec ?? 10 });
+    const fail = async (text) => {
+      refund(sender, item.price, `reembolso ${item.name}`);
+      await sock.sendMessage(remoteJid, { text: `${text} Se te devolvieron $${item.price}.` }).catch(() => {});
+      return false;
+    };
+
+    try {
+      if (item.type === 'sticker') {
+        const gif = await fetchStickerGif({ query: extra.join(' ').trim() });
+        const sticker = await heavyJobs.run(() => gifToSticker(gif.buffer, { maxSeconds: config.sticker?.maxDurationSec ?? 10 }));
         await sock.sendMessage(remoteJid, { sticker });
-      } catch (err) {
-        console.error('tienda/sticker error:', err.message);
-        refund(sender, item.price, 'reembolso sticker');
-        await sock.sendMessage(remoteJid, { text: `❌ No se pudo crear el sticker. Se te devolvieron $${item.price}.` }).catch(() => {});
-      }
-      return;
-    }
-
-    if (item.type === 'anonimo') {
-      const target = extra[0];
-      const text = extra.slice(1).join(' ');
-      if (!target || !text) {
-        await sock.sendMessage(remoteJid, { text: 'Uso: .tienda servicios anonimo <número> <texto>' });
-        updateUser(sender, { wallet: user.wallet });
         return;
       }
-      const jid = target.replace(/\D/g, '') + '@s.whatsapp.net';
-      try {
-        const sent = await sock.sendMessage(jid, { text: `📨 Mensaje anónimo:\n${text}` });
+
+      if (item.type === 'anonimo') {
+        const sent = await sock.sendMessage(anonTarget, { text: `📨 Mensaje anónimo:\n${anonText}` });
         await sock.sendMessage(remoteJid, { text: '✅ Mensaje anónimo enviado.' });
-        setTimeout(async () => {
+        const timer = setTimeout(async () => {
           try {
-            if (sent?.key) {
-              await sock.chatModify({ deleteForMe: { deleteMedia: false, key: sent.key, timestamp: Date.now() } }, jid);
-            }
+            if (sent?.key) await sock.chatModify({ deleteForMe: { deleteMedia: false, key: sent.key, timestamp: Date.now() } }, anonTarget);
           } catch {}
         }, 5 * 60 * 1000);
-      } catch {
-        await sock.sendMessage(remoteJid, { text: 'No se pudo enviar el mensaje.' });
-        updateUser(sender, { wallet: user.wallet });
+        timer.unref?.();
+        return;
       }
-      return;
-    }
 
-    if (item.type === 'unwarn') {
-      const newWarns = Math.max(0, (user.warns || 0) - 1);
-      updateUser(sender, { warns: newWarns });
-      await sock.sendMessage(remoteJid, { text: `✅ Warn quitado. Ahora tienes ${newWarns}.` });
-      return;
-    }
-
-    if (item.type === 'marco') {
-      try {
-        const url = await sock.profilePictureUrl(sender, 'image');
-        await sock.sendMessage(remoteJid, { image: { url }, caption: '🖼️ Foto de perfil (marco en desarrollo)' });
-      } catch {
-        await sock.sendMessage(remoteJid, { text: 'No se pudo obtener la foto de perfil.' });
-        updateUser(sender, { wallet: user.wallet });
+      if (item.type === 'unwarn') {
+        const warns = Math.max(0, (getUser(sender).warns || 0) - 1);
+        updateUser(sender, { warns });
+        await sock.sendMessage(remoteJid, { text: `✅ Warn quitado. Ahora tienes ${warns}.` });
+        return;
       }
-      return;
-    }
 
-    if (item.sound) {
-      const soundUrl = soundUrls[item.sound];
-      if (soundUrl) {
-        try {
-          const res = await fetch(soundUrl);
-          const mp3 = Buffer.from(await res.arrayBuffer());
-          const id = Date.now();
-          const tempDir = config.paths.temp;
-          if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
-          const mp3Path = path.join(tempDir, `s_${id}.mp3`);
-          const oggPath = path.join(tempDir, `s_${id}.ogg`);
-          fs.writeFileSync(mp3Path, mp3);
-          await execAsync(`ffmpeg -i "${mp3Path}" -c:a libopus -b:a 64k "${oggPath}" -y`);
-          const audio = fs.readFileSync(oggPath);
-          await sock.sendMessage(remoteJid, { audio, mimetype: 'audio/ogg; codecs=opus', ptt: true });
-          fs.unlinkSync(mp3Path);
-          fs.unlinkSync(oggPath);
-          return;
-        } catch {}
+      if (item.type === 'marco') {
+        await sock.sendMessage(remoteJid, { image: { url: profileUrl }, caption: '🖼️ Foto de perfil (marco en desarrollo)' });
+        return;
       }
-      await sock.sendMessage(remoteJid, { text: '❌ No se pudo enviar el sonido.' });
-      refund(sender, item.price, 'reembolso sonido');
-      return;
-    }
 
-    if (item.type === 'premium') {
-      const until = addPremiumDays(sender, item.days);
-      const days = Math.ceil((until - Date.now()) / (24 * 60 * 60 * 1000));
-      await sock.sendMessage(remoteJid, { text: `👑 Premium activado. Expira en ${days} días.` });
-      return;
+      if (item.sound) {
+        await sendSound(sock, remoteJid, item.sound);
+        return;
+      }
+
+      if (item.type === 'premium') {
+        const until = addPremiumDays(sender, item.days);
+        const days = Math.ceil((until - Date.now()) / (24 * 60 * 60 * 1000));
+        await sock.sendMessage(remoteJid, { text: `👑 Premium activado. Expira en ${days} días.` });
+      }
+    } catch (err) {
+      logger.warn({ err, item: item.name }, 'Falló una compra de la tienda');
+      return fail(err?.busy ? `⏳ ${err.message}` : `❌ No se pudo completar "${item.name}".`);
     }
   },
 };

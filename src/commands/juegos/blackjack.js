@@ -1,5 +1,5 @@
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
+import { applyDelta, parseAmount } from '../../services/economy/history.js';
 
 export default {
   name: 'blackjack',
@@ -7,16 +7,16 @@ export default {
   category: 'juegos',
   description: 'Blackjack simple. Ganas x2',
   react: '🃏',
-  async execute({ sock, remoteJid, sender, args, msg }) {
-    const amount = parseInt(args[0], 10);
-    if (!amount || amount <= 0) {
-      await sock.sendMessage(remoteJid, { text: 'Uso: .blackjack <cantidad>' }, { quoted: msg });
-      return;
+  async execute({ sock, remoteJid, sender, args }) {
+    const wallet = getUser(sender).wallet || 0;
+    const amount = parseAmount(args[0], wallet);
+    if (!amount) {
+      await sock.sendMessage(remoteJid, { text: 'Uso: .blackjack <cantidad|todo>' });
+      return false;
     }
-    const user = getUser(sender);
-    if ((user.wallet || 0) < amount) {
-      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' }, { quoted: msg });
-      return;
+    if (wallet < amount) {
+      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' });
+      return false;
     }
 
     const draw = () => Math.floor(Math.random() * 11) + 1;
@@ -28,13 +28,9 @@ export default {
     else if (dealer > 21 || player > dealer) win = true;
     else if (player === dealer) push = true;
 
-    const net = push ? 0 : (win ? amount : -amount);
-    updateUser(sender, { wallet: user.wallet + net });
-    saveEconomyFile();
+    applyDelta(sender, push ? 0 : (win ? amount : -amount), 'juego', 'blackjack');
 
     const result = push ? 'Empate' : (win ? `Ganaste *$${amount * 2}*!` : `Perdiste *$${amount}*`);
-    await sock.sendMessage(remoteJid, {
-      text: `🃏 Tú: *${player}* | Bot: *${dealer}*\n${result}`,
-    }, { quoted: msg });
+    await sock.sendMessage(remoteJid, { text: `🃏 Tú: *${player}* | Bot: *${dealer}*\n${result}` });
   },
 };

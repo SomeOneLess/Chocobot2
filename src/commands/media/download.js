@@ -1,9 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
 import { hasActivePremium } from '../../services/premium/index.js';
-import { addHistory, refund } from '../../services/economy/history.js';
+import { applyDelta, refund } from '../../services/economy/history.js';
+import { heavyJobs } from '../../utils/async.js';
+import logger from '../../utils/logger.js';
 import { execFileAsync, probeVideoCodec, safeUnlink } from '../../services/media/ffmpegTools.js';
 import config from '../../config/index.js';
 
@@ -13,11 +14,22 @@ const MAX_MB = config.media?.maxFileSizeMB || 50;
 const COOKIES_FILE = path.join(config.paths.data, 'cookies.txt');
 const VIDEO_EXT = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.flv', '.avi']);
 
+function isPrivateHost(host) {
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) return true;
+  if (host.includes(':')) return true; // IPv6 literal
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 function detectPlatform(url) {
   let u;
   try { u = new URL(url); } catch { return null; }
   if (!['http:', 'https:'].includes(u.protocol)) return null;
   const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  // Evita que se use el bot para consultar la red interna (localhost, redes privadas, metadatos cloud).
+  if (isPrivateHost(host)) return null;
   if (/(^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com)$/.test(host)) return 'youtube';
   return 'generic';
 }
@@ -119,20 +131,17 @@ export default {
     const platform = url ? detectPlatform(url) : null;
     if (!platform) {
       await sock.sendMessage(remoteJid, { text: 'Uso: .dl <enlace>' });
-      return;
+      return false;
     }
 
     const isPremium = hasActivePremium(sender);
-    const user = getUser(sender);
-    if (!isPremium && (user.wallet || 0) < COST) {
+    if (!isPremium && (getUser(sender).wallet || 0) < COST) {
       await sock.sendMessage(remoteJid, { text: `Necesitas $${COST} para descargar. (Premium: gratis)` });
-      return;
+      return false;
     }
-
-    if (!isPremium) {
-      updateUser(sender, { wallet: user.wallet - COST });
-      saveEconomyFile();
-      addHistory(sender, 'download', -COST, 'descarga');
+    if (!isPremium && !applyDelta(sender, -COST, 'download', 'descarga').ok) {
+      await sock.sendMessage(remoteJid, { text: `Necesitas $${COST} para descargar.` });
+      return false;
     }
 
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -144,30 +153,32 @@ export default {
 
       let file = null;
       const failures = [];
-      for (const strategy of buildStrategies(platform)) {
-        try {
-          file = await runStrategy(url, tempDir, id, strategy);
-          break;
-        } catch (err) {
-          failures.push(explain(err));
-          console.error(`[download] ${platform}/${strategy.name} falló:`, String(err.stderr || err.message).slice(0, 800));
-          cleanup(tempDir, id);
-          if (err.fatal || err.code === 'ENOENT') break;
+      await heavyJobs.run(async () => {
+        for (const strategy of buildStrategies(platform)) {
+          try {
+            file = await runStrategy(url, tempDir, id, strategy);
+            break;
+          } catch (err) {
+            failures.push(explain(err));
+            logger.warn({ platform, strategy: strategy.name, err: String(err.stderr || err.message).slice(0, 800) }, 'download: estrategia falló');
+            cleanup(tempDir, id);
+            if (err.fatal || err.code === 'ENOENT') break;
+          }
         }
-      }
-      if (!file) throw new Error(failures[failures.length - 1] || 'no se pudo descargar');
-
-      file = await ensureWhatsappMp4(file, tempDir, id);
+        if (!file) throw new Error(failures[failures.length - 1] || 'no se pudo descargar');
+        file = await ensureWhatsappMp4(file, tempDir, id);
+      });
       const size = fs.statSync(file).size;
       if (size > MAX_MB * 1024 * 1024) throw new Error(`el video pesa más de ${MAX_MB} MB`);
 
       await sock.sendMessage(remoteJid, { video: fs.readFileSync(file), caption: '⬇️ Descargado' });
     } catch (err) {
-      console.error('[download] error final:', err.message);
+      logger.warn({ err: err.message }, 'download: error final');
       if (!isPremium) refund(sender, COST, 'reembolso descarga');
       await sock.sendMessage(remoteJid, {
         text: `❌ No se pudo descargar: ${err.message}.${isPremium ? '' : ` Se te devolvieron $${COST}`}`,
       }).catch(() => {});
+      return false;
     } finally {
       cleanup(tempDir, id);
     }

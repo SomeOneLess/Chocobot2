@@ -1,5 +1,5 @@
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
+import { applyDelta, parseAmount } from '../../services/economy/history.js';
 
 export default {
   name: 'crash',
@@ -7,28 +7,27 @@ export default {
   category: 'juegos',
   description: 'Crash. Retira antes de que explote.',
   react: '🚀',
-  async execute({ sock, remoteJid, sender, args, msg }) {
-    const amount = parseInt(args[0], 10);
-    const cashout = parseFloat(args[1]) || 2;
-    if (!amount || amount <= 0 || cashout < 1.2 || cashout > 10) {
-      await sock.sendMessage(remoteJid, { text: 'Uso: .crash <cantidad> <multiplicador>' }, { quoted: msg });
-      return;
+  async execute({ sock, remoteJid, sender, args }) {
+    const wallet = getUser(sender).wallet || 0;
+    const amount = parseAmount(args[0], wallet);
+    const cashout = args[1] === undefined ? 2 : parseFloat(args[1]);
+    if (!amount || !Number.isFinite(cashout) || cashout < 1.2 || cashout > 10) {
+      await sock.sendMessage(remoteJid, { text: 'Uso: .crash <cantidad|todo> <multiplicador 1.2-10>' });
+      return false;
     }
-    const user = getUser(sender);
-    if ((user.wallet || 0) < amount) {
-      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' }, { quoted: msg });
-      return;
+    if (wallet < amount) {
+      await sock.sendMessage(remoteJid, { text: 'No tienes suficiente dinero.' });
+      return false;
     }
 
-    const crashPoint = Math.max(1.0, Math.random() * Math.random() * 6 + 1);
+    // Distribución estándar de crash: P(crash ≥ x) = 0.97 / x → retorno esperado 97% para cualquier retiro.
+    const crashPoint = Math.min(1000, Math.max(1, 0.97 / (1 - Math.random())));
     const win = cashout <= crashPoint;
-    const net = win ? Math.floor(amount * (cashout - 1)) : -amount;
-
-    updateUser(sender, { wallet: user.wallet + net });
-    saveEconomyFile();
+    const payout = Math.floor(amount * cashout);
+    applyDelta(sender, win ? payout - amount : -amount, 'juego', 'crash');
 
     await sock.sendMessage(remoteJid, {
-      text: `🚀 Crash en *${crashPoint.toFixed(2)}x*. Retiraste en *${cashout}x*.\n${win ? `Ganaste *$${Math.floor(amount * cashout)}*!` : `Perdiste *$${amount}*`}`,
-    }, { quoted: msg });
+      text: `🚀 Crash en *${crashPoint.toFixed(2)}x*. Retiraste en *${cashout}x*.\n${win ? `Ganaste *$${payout}*!` : `Perdiste *$${amount}*`}`,
+    });
   },
 };

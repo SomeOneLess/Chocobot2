@@ -1,8 +1,16 @@
-import { getUser, updateUser } from '../../services/database/users.js';
-import { saveEconomyFile } from '../../services/database/economyFile.js';
+import { getUser } from '../../services/database/users.js';
+import { applyDelta } from '../../services/economy/history.js';
 
 const AMOUNT = 50;
 const symbols = ['🍒', '🍋', '🍊', '🍇', '⭐', '💎', '7️⃣'];
+
+// Retorno al jugador ≈ 89% (antes era ≈170%: ganar dinero infinito).
+function multiplierFor(a, b, c) {
+  if (a === b && b === c) return a === '💎' || a === '7️⃣' ? 25 : 12;
+  if (a === b || b === c || a === c) return 1.2;
+  if (a === '⭐' || b === '⭐' || c === '⭐') return 0.5;
+  return 0;
+}
 
 export default {
   name: 'slot',
@@ -10,35 +18,19 @@ export default {
   category: 'juegos',
   description: 'Tragamonedas automático ($50)',
   react: '🎰',
-  async execute({ sock, remoteJid, sender, msg }) {
-    const user = getUser(sender);
-    if ((user.wallet || 0) < AMOUNT) {
-      await sock.sendMessage(remoteJid, { text: `Necesitas al menos $${AMOUNT}.` }, { quoted: msg });
-      return;
+  async execute({ sock, remoteJid, sender }) {
+    if ((getUser(sender).wallet || 0) < AMOUNT) {
+      await sock.sendMessage(remoteJid, { text: `Necesitas al menos $${AMOUNT}.` });
+      return false;
     }
 
     const roll = () => symbols[Math.floor(Math.random() * symbols.length)];
     const a = roll(), b = roll(), c = roll();
+    const multiplier = multiplierFor(a, b, c);
+    const payout = Math.floor(AMOUNT * multiplier);
+    const { wallet } = applyDelta(sender, payout - AMOUNT, 'juego', 'slot');
 
-    let multiplier = 0;
-    if (a === b && b === c) {
-      multiplier = a === '💎' || a === '7️⃣' ? 15 : 8;
-    } else if (a === b || b === c || a === c) {
-      multiplier = 3;
-    } else if (a === '⭐' || b === '⭐' || c === '⭐') {
-      multiplier = 1.5;
-    }
-
-    const net = multiplier ? Math.floor(AMOUNT * (multiplier - 1)) : -AMOUNT;
-    updateUser(sender, { wallet: user.wallet + net });
-    saveEconomyFile();
-
-    const result = multiplier
-      ? `¡Ganaste *$${Math.floor(AMOUNT * multiplier)}*!`
-      : `Perdiste *$${AMOUNT}*`;
-
-    await sock.sendMessage(remoteJid, {
-      text: `🎰 ${a} ${b} ${c}\n${result}\nSaldo: $${user.wallet + net}`,
-    }, { quoted: msg });
+    const result = payout > AMOUNT ? `¡Ganaste *$${payout}*!` : payout > 0 ? `Recuperas *$${payout}*` : `Perdiste *$${AMOUNT}*`;
+    await sock.sendMessage(remoteJid, { text: `🎰 ${a} ${b} ${c}\n${result}\nSaldo: $${wallet}` });
   },
 };
