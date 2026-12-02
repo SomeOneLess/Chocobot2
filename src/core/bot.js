@@ -1,21 +1,23 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, makeCacheableSignalKeyStore } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import NodeCache from 'node-cache';
 import qrcode from 'qrcode-terminal';
 import readline from 'readline';
-import path from 'path';
+import pino from 'pino';
 import config from '../config/index.js';
 import logger from '../utils/logger.js';
 import { MessageHandler } from './commandHandler.js';
 import { storeMessage } from '../commands/general/undel.js';
 
 const usePairingCode = process.argv.includes('--code') || process.env.USE_PAIRING_CODE === 'true';
-
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 const question = (text) => new Promise((resolve) => rl.question(text, resolve));
 
 let isStarting = false;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
+
+// Logger silencioso para Baileys (evita conflictos)
+const baileysLogger = pino({ level: 'silent' });
 
 export class Bot {
   constructor() {
@@ -24,53 +26,44 @@ export class Bot {
   }
 
   async start() {
-    if (isStarting) {
-      logger.warn('Inicio ya en curso, omitiendo');
-      return;
-    }
+    if (isStarting) return;
     isStarting = true;
 
     try {
       await this.handler.loadCommands();
 
       const { state, saveCreds } = await useMultiFileAuthState(config.paths.auth);
-      const msgRetryCounterCache = new NodeCache({ stdTTL: 300, checkperiod: 60 });
+      const { version } = await fetchLatestBaileysVersion();
+      const msgRetryCounterCache = new NodeCache({ stdTTL: 60, checkperiod: 30 });
 
       this.sock = makeWASocket({
-        auth: {
-          creds: state.creds,
-          keys: makeCacheableSignalKeyStore(state.keys, logger),
-        },
+        version,
+        auth: state,
+        logger: baileysLogger,
         msgRetryCounterCache,
-        logger,
         printQRInTerminal: false,
-        browser: ['Windows', 'Chrome', '120.0.0'],
+        browser: ['Chrome (Linux)', '', ''],
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
-        generateHighQualityLinkPreview: false,
         markOnlineOnConnect: false,
-        connectTimeoutMs: config.connection.connectTimeoutMs,
-        keepAliveIntervalMs: config.connection.keepAliveIntervalMs,
-        defaultQueryTimeoutMs: config.connection.defaultQueryTimeoutMs,
+        connectTimeoutMs: 60_000,
+        keepAliveIntervalMs: 30_000,
+        defaultQueryTimeoutMs: 60_000,
       });
 
       this.sock.ev.on('creds.update', saveCreds);
 
-      if (usePairingCode && !this.sock.authState.creds.registered) {
+      if (usePairingCode && !state.creds.registered) {
         setTimeout(async () => {
           try {
             let phone = process.env.BOT_PHONE || config.owner.number || '';
-            if (!phone) {
-              phone = await question('📱 Número con código de país (ej. 5491123456789): ');
-            }
+            if (!phone) phone = await question('Número (ej. 5491123456789): ');
             phone = phone.replace(/\D/g, '');
             if (phone) {
               const code = await this.sock.requestPairingCode(phone);
-              const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
-              logger.info(`🔑 Código de vinculación: ${formatted}`);
+              console.log(`\n🔑 Código: ${code?.match(/.{1,4}/g)?.join('-') || code}\n`);
             }
           } catch (err) {
-            logger.error({ err }, 'Error generando código de vinculación');
+            logger.error({ err }, 'Error código de vinculación');
           }
         }, 3000);
       }
@@ -82,16 +75,12 @@ export class Bot {
             if (msg.message && !msg.key.fromMe) storeMessage(msg);
           }
         }
-        this.handler.handleMessages(this.sock, m).catch((err) => {
-          logger.error({ err }, 'Error no controlado en handleMessages');
-        });
+        this.handler.handleMessages(this.sock, m).catch(() => {});
       });
-      this.sock.ev.on('messages.update', (updates) => this.handleMessagesUpdate(updates));
-      this.sock.ev.on('group-participants.update', (update) => this.handleGroupParticipants(update));
 
       logger.info('Bot iniciado');
     } catch (err) {
-      logger.error({ err }, 'Error al iniciar el bot');
+      logger.error({ err }, 'Error al iniciar');
       throw err;
     } finally {
       isStarting = false;
@@ -100,63 +89,29 @@ export class Bot {
 
   handleConnection({ connection, lastDisconnect, qr }) {
     if (qr && !usePairingCode) {
-      console.log('\n📱 Escanea el código QR:\n');
+      console.log('\n📱 Escanea el QR:\n');
       qrcode.generate(qr, { small: true });
-      logger.info('QR generado - escanéalo con WhatsApp');
     }
 
     if (connection === 'open') {
       reconnectAttempts = 0;
-      logger.info(`✅ Conectado como ${this.sock.user?.id || 'desconocido'}`);
+      logger.info(`✅ Conectado: ${this.sock.user?.id || '?'}`);
     }
 
     if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+      const code = lastDisconnect?.error?.output?.statusCode;
+      logger.warn({ code }, 'Conexión cerrada');
 
-      logger.warn({ statusCode, message: lastDisconnect?.error?.message }, 'Conexión cerrada');
+      try { this.sock?.end?.(); } catch {}
 
-      try {
-        this.sock?.ws?.close();
-        this.sock?.ev?.removeAllListeners();
-      } catch {}
-
-      if (!isLoggedOut) {
-        const delay = statusCode === 405 ? 30_000 : config.connection.reconnectDelayMs;
-        logger.info(`Reconectando en ${delay}ms (intento ${reconnectAttempts + 1})`);
-        this.scheduleReconnect(delay);
-      } else {
-        logger.error('Sesión revocada. No se borraron las credenciales. Revisa dispositivos vinculados.');
+      if (code !== DisconnectReason.loggedOut && reconnectAttempts < 5) {
+        const delay = code === 405 ? 60_000 : 5000;
+        reconnectAttempts++;
+        logger.info(`Reintento ${reconnectAttempts} en ${delay / 1000}s`);
+        reconnectTimer = setTimeout(() => this.start().catch(() => {}), delay);
+      } else if (code === DisconnectReason.loggedOut) {
+        logger.error('Sesión cerrada. Borra auth/ y reinicia.');
       }
     }
-  }
-
-  scheduleReconnect(customDelay) {
-    if (reconnectTimer) return;
-    if (reconnectAttempts >= config.connection.maxReconnectAttempts) {
-      logger.error('Máximo de reconexiones alcanzado. Saliendo.');
-      process.exit(1);
-    }
-
-    reconnectAttempts++;
-    const delay = customDelay || config.connection.reconnectDelayMs;
-
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      this.start().catch(() => this.scheduleReconnect());
-    }, delay);
-  }
-
-  async handleMessagesUpdate(updates) {
-    // Anti-delete se implementará en events/antiDelete.js
-    logger.debug({ updates }, 'messages.update');
-  }
-
-  async handleGroupParticipants(update) {
-    const { id, participants, action } = update;
-    if (action !== 'add') return;
-
-    // Welcome se implementará con servicio de grupos
-    logger.debug({ id, participants }, 'Nuevos participantes');
   }
 }
