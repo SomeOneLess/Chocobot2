@@ -4,8 +4,8 @@
  */
 import fs from 'fs';
 import path from 'path';
-import config from '../../config/index.js';
-import { getDayKey } from '../daily.js';
+import config from '../config/index.js';
+import { getDayKey } from './daily.js';
 
 const FILE = path.join(config.paths.data, 'secretos.json');
 

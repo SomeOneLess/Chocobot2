@@ -1,0 +1,7 @@
+[
+  {
+    "id": 1,
+    "fecha": "2026-12-01 21:04",
+    "cambio": "Corregido import en secreto.js (ruta de config y daily). Creado sistema de log con comando .log. Actualizado help y premium con información vigente."
+  }
+]

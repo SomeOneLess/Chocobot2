@@ -23,7 +23,9 @@ export default {
     }
 
     let text = `*Comandos*\n\n`;
-    text += `👑 *Premium* — ${prefix}premium | ${prefix}tienda premium\n\n`;
+    text += `👑 *Premium* — ${prefix}premium | ${prefix}tienda premium\n`;
+    text += `📋 *Log* — ${prefix}log [número]\n`;
+    text += `🤫 *Secreto* — ${prefix}secreto <número> <mensaje>\n\n`;
 
     for (const [cat, cmds] of Object.entries(byCategory)) {
       const catInfo = categories[cat] || { name: cat, emoji: '📁' };
