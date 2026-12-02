@@ -44,7 +44,7 @@ export class Bot {
         msgRetryCounterCache,
         logger,
         printQRInTerminal: false,
-        browser: ['Debian', 'Chrome', '13.0.0'],
+        browser: ['Ubuntu', 'Chrome', '22.04.4'],
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
         connectTimeoutMs: config.connection.connectTimeoutMs,
@@ -98,8 +98,9 @@ export class Bot {
 
   handleConnection({ connection, lastDisconnect, qr }) {
     if (qr && !usePairingCode) {
-      logger.info('📱 Escanea el código QR:');
+      console.log('\n📱 Escanea el código QR:\n');
       qrcode.generate(qr, { small: true });
+      logger.info('QR generado - escanéalo con WhatsApp');
     }
 
     if (connection === 'open') {
@@ -119,14 +120,16 @@ export class Bot {
       } catch {}
 
       if (!isLoggedOut) {
-        this.scheduleReconnect();
+        const delay = statusCode === 405 ? 30_000 : config.connection.reconnectDelayMs;
+        logger.info(`Reconectando en ${delay}ms (intento ${reconnectAttempts + 1})`);
+        this.scheduleReconnect(delay);
       } else {
         logger.error('Sesión revocada. No se borraron las credenciales. Revisa dispositivos vinculados.');
       }
     }
   }
 
-  scheduleReconnect() {
+  scheduleReconnect(customDelay) {
     if (reconnectTimer) return;
     if (reconnectAttempts >= config.connection.maxReconnectAttempts) {
       logger.error('Máximo de reconexiones alcanzado. Saliendo.');
@@ -134,12 +137,12 @@ export class Bot {
     }
 
     reconnectAttempts++;
-    logger.info(`Reconectando en ${config.connection.reconnectDelayMs}ms (intento ${reconnectAttempts})`);
+    const delay = customDelay || config.connection.reconnectDelayMs;
 
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       this.start().catch(() => this.scheduleReconnect());
-    }, config.connection.reconnectDelayMs);
+    }, delay);
   }
 
   async handleMessagesUpdate(updates) {
